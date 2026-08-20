@@ -4,442 +4,433 @@
  */
 
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { 
-  ActionType, 
-  TimelineNote, 
-  WorkoutTrack, 
-  GameSettings, 
-  GameStats, 
-  HitRating 
-} from './types';
-import { PRESET_TRACKS, THEMES, ACTION_CONFIG } from './data/presets';
-import { soundEngine } from './audio/soundEngine';
-import { NeonTunnelCanvas } from './components/NeonTunnelCanvas';
-import { StickFigureGuide } from './components/StickFigureGuide';
-import { ScoreComboHUD } from './components/ScoreComboHUD';
-import { TimelineEditor } from './components/TimelineEditor';
-import { WorkoutControls } from './components/WorkoutControls';
-import { RecordingOverlays } from './components/RecordingOverlays';
+import { AudioEngine } from './audio/AudioEngine';
+import { AudioClock } from './core/AudioClock';
+import { BeatmapData } from './beatmap/BeatmapData';
+import { BeatGrid } from './rhythm/BeatGrid';
+import { IRenderer } from './renderer/IRenderer';
+import { CanvasTunnelRenderer } from './renderer/CanvasTunnelRenderer';
+import { DEFAULT_WORKOUT_PROJECT, ProjectManager } from './core/ProjectManager';
+import { getTheme, THEME_NEON } from './themes/ThemeRegistry';
+import { ThemeDefinition } from './themes/types';
+import { BeatmapEvent, BeatmapProject, HitFeedbackType } from './beatmap/types';
+import { ActionType } from './actions/types';
+import { TimingCalculator } from './rhythm/TimingCalculator';
+import { WaveformAnalyzer } from './audio/WaveformAnalyzer';
+
+// Modular UI Components
+import { EditorToolbar } from './ui/EditorToolbar';
+import { PoseGuide } from './ui/PoseGuide';
+import { ScoreComboHUD } from './ui/ScoreComboHUD';
+import { VideoRecordingBar } from './ui/VideoRecordingBar';
+import { BeatmapTimelineEditor } from './editor/BeatmapTimelineEditor';
 
 export default function App() {
-  // Workout Track & Timeline State
-  const [currentTrack, setCurrentTrack] = useState<WorkoutTrack>(PRESET_TRACKS[0]);
+  // --- Core Engines & Data References ---
+  const audioEngineRef = useRef<AudioEngine>(new AudioEngine());
+  const audioClockRef = useRef<AudioClock>(new AudioClock(audioEngineRef.current));
+  const rendererRef = useRef<IRenderer>(new CanvasTunnelRenderer());
+
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+
+  // --- Project & Beatmap State ---
+  const [project, setProject] = useState<BeatmapProject>(DEFAULT_WORKOUT_PROJECT);
+  const [beatmapData] = useState<BeatmapData>(new BeatmapData(DEFAULT_WORKOUT_PROJECT.events));
+  const [beatGrid, setBeatGrid] = useState<BeatGrid>(
+    new BeatGrid({
+      bpm: DEFAULT_WORKOUT_PROJECT.bpm,
+      beatOffset: DEFAULT_WORKOUT_PROJECT.beatOffset,
+      timeSignature: DEFAULT_WORKOUT_PROJECT.timeSignature,
+      beatDivision: DEFAULT_WORKOUT_PROJECT.beatDivision,
+    })
+  );
+
+  // --- Audio & Waveform State ---
+  const [musicFileName, setMusicFileName] = useState<string>(DEFAULT_WORKOUT_PROJECT.musicFileName);
+  const [waveformPeaks, setWaveformPeaks] = useState<Float32Array | null>(() =>
+    WaveformAnalyzer.generateSyntheticWaveform(DEFAULT_WORKOUT_PROJECT.audioDuration, DEFAULT_WORKOUT_PROJECT.bpm, 1500)
+  );
+  const [duration, setDuration] = useState<number>(DEFAULT_WORKOUT_PROJECT.audioDuration);
   const [currentTime, setCurrentTime] = useState<number>(0);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
-  const [countdown, setCountdown] = useState<number | null>(null);
+  const [isMuted, setIsMuted] = useState<boolean>(false);
 
-  // Active pose on stick figure / player
-  const [currentAction, setCurrentAction] = useState<ActionType | 'IDLE'>('IDLE');
-  const activePoseTimeoutRef = useRef<number | null>(null);
+  // --- Application Mode & Theme ---
+  const [mode, setMode] = useState<'editor' | 'video'>('editor');
+  const [currentTheme, setCurrentTheme] = useState<ThemeDefinition>(getTheme(DEFAULT_WORKOUT_PROJECT.theme));
 
-  // Studio / Recording Viewport mode
-  const [isRecordingMode, setIsRecordingMode] = useState<boolean>(false);
-  const [isTimelineOpen, setIsTimelineOpen] = useState<boolean>(false);
+  // --- Live Gameplay & Pose Guide Telemetry ---
+  const [currentAction, setCurrentAction] = useState<ActionType>('REST');
+  const [upcomingAction, setUpcomingAction] = useState<ActionType | undefined>(undefined);
+  const [score, setScore] = useState<number>(0);
+  const [combo, setCombo] = useState<number>(0);
+  const [maxCombo, setMaxCombo] = useState<number>(0);
+  const [caloriesBurned, setCaloriesBurned] = useState<number>(0);
+  const [latestRating, setLatestRating] = useState<HitFeedbackType | null>(null);
+  const [ratingTriggerId, setRatingTriggerId] = useState<number>(0);
 
-  // Settings
-  const [settings, setSettings] = useState<GameSettings>({
-    autoplay: true,
-    approachTime: 2.0,
-    soundEnabled: true,
-    musicEnabled: true,
-    sfxVolume: 0.8,
-    musicVolume: 0.45,
-    theme: 'cyberpunk',
-    showStickGuide: true,
-    showHUD: true,
-    showTimelineBar: true,
-    showHitZones: true,
-    showWatermark: true,
-    channelName: '@NeonFitness',
-    workoutTitle: '10-Min Cardio Boxing & Agility',
-    viewMode: 'first-person',
-    cameraShake: true,
-    showPoseCountdown: true,
-  });
+  // --- Studio Overlays & Safe Zones ---
+  const [showWatermark, setShowWatermark] = useState<boolean>(true);
+  const [showSafeZones, setShowSafeZones] = useState<boolean>(false);
+  const [channelName, setChannelName] = useState<string>('@NeonFitnessStudio');
+  const [workoutTitle, setWorkoutTitle] = useState<string>(DEFAULT_WORKOUT_PROJECT.name);
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
 
-  // Telemetry & Workout Stats
-  const [stats, setStats] = useState<GameStats>({
-    score: 0,
-    combo: 0,
-    maxCombo: 0,
-    perfectCount: 0,
-    superbCount: 0,
-    goodCount: 0,
-    missCount: 0,
-    calories: 0,
-    accuracy: 100,
-    heartRate: 128,
-  });
+  // Version counter to force re-renders on beatmap mutations
+  const [, setBeatmapVersion] = useState<number>(0);
 
-  const theme = THEMES[settings.theme] || THEMES.cyberpunk;
-
-  // Animation / Time synchronization references
-  const lastFrameTimeRef = useRef<number | null>(null);
-  const currentTimeRef = useRef<number>(0);
-  currentTimeRef.current = currentTime;
-
-  // Trigger pose action helper
-  const triggerPose = useCallback((action: ActionType, durationMs: number = 380) => {
-    setCurrentAction(action);
-    if (activePoseTimeoutRef.current) {
-      window.clearTimeout(activePoseTimeoutRef.current);
+  // Initialize Canvas Renderer
+  useEffect(() => {
+    if (canvasRef.current) {
+      rendererRef.current.init(canvasRef.current);
+      rendererRef.current.setTheme(currentTheme);
     }
-    activePoseTimeoutRef.current = window.setTimeout(() => {
-      setCurrentAction('IDLE');
-    }, durationMs);
+    return () => {
+      rendererRef.current.destroy();
+    };
   }, []);
 
-  // Handle Note Hit in Autoplay or Manual Play
-  const handleNoteHit = useCallback((note: TimelineNote, rating: HitRating = 'PERFECT') => {
-    // 1. Trigger Stick figure pose
-    triggerPose(note.action, 420);
-
-    // 2. Play Sound Effect
-    if (settings.soundEnabled) {
-      soundEngine.playActionHit(note.action, rating);
-    }
-
-    // 3. Update Workout Score & Stats
-    const config = ACTION_CONFIG[note.action];
-    const scoreVal = rating === 'SUPERB' ? 150 : rating === 'PERFECT' ? 100 : rating === 'GOOD' ? 50 : 0;
-    const calVal = config ? config.caloriesPerHit : 0.4;
-
-    setStats((prev) => {
-      const newCombo = prev.combo + 1;
-      const newMaxCombo = Math.max(prev.maxCombo, newCombo);
-      const newScore = prev.score + scoreVal * (1 + Math.floor(newCombo / 10) * 0.1);
-      const newCals = prev.calories + calVal;
-      const totalHits = prev.perfectCount + prev.superbCount + prev.goodCount + prev.missCount + 1;
-      const accurateHits = (rating === 'SUPERB' || rating === 'PERFECT' ? 1 : 0.75) + prev.perfectCount + prev.superbCount + (prev.goodCount * 0.75);
-      const newAccuracy = (accurateHits / totalHits) * 100;
-
-      return {
-        ...prev,
-        score: Math.round(newScore),
-        combo: newCombo,
-        maxCombo: newMaxCombo,
-        calories: newCals,
-        accuracy: Math.min(100, newAccuracy),
-        perfectCount: rating === 'PERFECT' ? prev.perfectCount + 1 : prev.perfectCount,
-        superbCount: rating === 'SUPERB' ? prev.superbCount + 1 : prev.superbCount,
-        goodCount: rating === 'GOOD' ? prev.goodCount + 1 : prev.goodCount,
-        currentRating: {
-          text: rating,
-          id: Date.now(),
-          scoreVal,
-        },
-      };
-    });
-  }, [settings.soundEnabled, triggerPose]);
-
-  // Autoplay Trigger callback from Canvas
-  const handleCanvasNoteTrigger = useCallback((note: TimelineNote) => {
-    if (settings.autoplay) {
-      // Randomly award SUPERB or PERFECT for vibrant workout replay
-      const rating: HitRating = Math.random() > 0.35 ? 'PERFECT' : 'SUPERB';
-      handleNoteHit(note, rating);
-    }
-  }, [settings.autoplay, handleNoteHit]);
-
-  // Main Playback Time Loop
+  // Update theme in renderer
   useEffect(() => {
-    let animationId: number;
+    rendererRef.current.setTheme(currentTheme);
+  }, [currentTheme]);
 
-    const tick = (timestamp: number) => {
-      if (!lastFrameTimeRef.current) {
-        lastFrameTimeRef.current = timestamp;
-      }
-      const delta = (timestamp - lastFrameTimeRef.current) / 1000;
-      lastFrameTimeRef.current = timestamp;
+  // Handle Resize for 16:9 canvas
+  const handleResize = useCallback(() => {
+    if (canvasRef.current && containerRef.current) {
+      const w = 1920;
+      const h = 1080;
+      rendererRef.current.resize(w, h);
+    }
+  }, []);
 
-      if (isPlaying) {
-        setCurrentTime((prevTime) => {
-          const nextTime = prevTime + delta;
-          if (nextTime >= currentTrack.duration) {
-            setIsPlaying(false);
-            soundEngine.stopProceduralMusic();
-            soundEngine.pauseCustomAudio();
-            return currentTrack.duration;
-          }
-          return nextTime;
-        });
-      }
+  useEffect(() => {
+    window.addEventListener('resize', handleResize);
+    handleResize();
+    return () => window.removeEventListener('resize', handleResize);
+  }, [handleResize]);
 
-      animationId = requestAnimationFrame(tick);
-    };
+  // Master 60 FPS Game Loop
+  useEffect(() => {
+    let animId: number;
+    let lastTime = performance.now();
 
-    animationId = requestAnimationFrame(tick);
-    return () => {
-      cancelAnimationFrame(animationId);
-      lastFrameTimeRef.current = null;
-    };
-  }, [isPlaying, currentTrack.duration]);
+    const loop = (now: number) => {
+      const dt = Math.min(0.1, (now - lastTime) / 1000);
+      lastTime = now;
 
-  // Toggle Play / Start with Countdown
-  const handleTogglePlay = () => {
-    if (isPlaying) {
-      setIsPlaying(false);
-      soundEngine.stopProceduralMusic();
-      soundEngine.pauseCustomAudio();
-      setCountdown(null);
-    } else {
-      if (currentTime >= currentTrack.duration) {
-        setCurrentTime(0);
-      }
-      // Start 3-second countdown if at start
-      if (currentTime < 0.5) {
-        setCountdown(3);
-        const countTimer = window.setInterval(() => {
-          setCountdown((c) => {
-            if (c === null || c <= 1) {
-              window.clearInterval(countTimer);
-              setIsPlaying(true);
-              if (settings.musicEnabled) {
-                soundEngine.startProceduralMusic(currentTrack.bpm);
-              }
-              soundEngine.playCustomAudio(0);
-              return null;
-            }
-            return c - 1;
-          });
-        }, 800);
+      const engineTime = audioClockRef.current.getCurrentTime();
+      setCurrentTime(engineTime);
+
+      const bpm = beatGrid.getConfig().bpm;
+      const beatPos = beatGrid.getBeatPosition(engineTime);
+
+      // Query active events from beatmap engine
+      const activeEvents = beatmapData.getVisibleEvents(engineTime, 2.5, 0.2);
+
+      // Check upcoming actions for Pose Guide
+      const upcoming = activeEvents.find((e) => e.time > engineTime);
+      if (upcoming) {
+        setUpcomingAction(upcoming.action);
       } else {
-        setIsPlaying(true);
-        if (settings.musicEnabled) {
-          soundEngine.startProceduralMusic(currentTrack.bpm);
-        }
-        soundEngine.playCustomAudio(currentTime);
-      }
-    }
-  };
-
-  // Restart to beginning
-  const handleRestart = () => {
-    setCurrentTime(0);
-    setIsPlaying(false);
-    soundEngine.stopProceduralMusic();
-    soundEngine.seekCustomAudio(0);
-    setStats({
-      score: 0,
-      combo: 0,
-      maxCombo: 0,
-      perfectCount: 0,
-      superbCount: 0,
-      goodCount: 0,
-      missCount: 0,
-      calories: 0,
-      accuracy: 100,
-      heartRate: currentTrack.bpm,
-    });
-    setCurrentAction('IDLE');
-    setCountdown(null);
-  };
-
-  // Seek time
-  const handleSeek = (newTime: number) => {
-    const clamped = Math.max(0, Math.min(currentTrack.duration, newTime));
-    setCurrentTime(clamped);
-    soundEngine.seekCustomAudio(clamped);
-  };
-
-  // Switch Track
-  const handleSelectTrack = (track: WorkoutTrack) => {
-    setCurrentTrack(track);
-    handleRestart();
-  };
-
-  // Update Settings
-  const handleUpdateSettings = (newSettings: Partial<GameSettings>) => {
-    setSettings((prev) => {
-      const updated = { ...prev, ...newSettings };
-      if (newSettings.musicEnabled !== undefined || newSettings.soundEnabled !== undefined) {
-        soundEngine.setVolumes(
-          updated.musicEnabled ? updated.musicVolume : 0,
-          updated.soundEnabled ? updated.sfxVolume : 0
-        );
-        if (!updated.musicEnabled) {
-          soundEngine.stopProceduralMusic();
-        } else if (isPlaying) {
-          soundEngine.startProceduralMusic(currentTrack.bpm);
-        }
-      }
-      return updated;
-    });
-  };
-
-  // Manual Keyboard Controls
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLSelectElement) {
-        return;
+        setUpcomingAction(undefined);
       }
 
-      const key = e.key.toLowerCase();
-      let matchedAction: ActionType | null = null;
+      // Check hit note arrival at hit zone (autoplay evaluation)
+      for (const evt of activeEvents) {
+        if (!audioClockRef.current.hasTriggered(evt.id)) {
+          // Object arrives at hit zone window
+          if (engineTime >= evt.time - 0.04) {
+            audioClockRef.current.markTriggered(evt.id);
 
-      if (key === 'q' || key === 'j') matchedAction = 'PUNCH_L';
-      else if (key === 'w' || key === 'k') matchedAction = 'PUNCH_R';
-      else if (key === 'a' || key === 'arrowleft') matchedAction = 'MOVE_L';
-      else if (key === 'd' || key === 'arrowright') matchedAction = 'MOVE_R';
-      else if (key === 's' || key === 'arrowdown') matchedAction = 'SQUAT';
-      else if (key === ' ' || key === 'arrowup') {
-        matchedAction = 'JUMP';
-        e.preventDefault();
-      }
+            const hitResult = TimingCalculator.evaluateHit(engineTime, evt.time, combo);
+            const finalRating = evt.feedback || hitResult.rating;
 
-      if (matchedAction) {
-        triggerPose(matchedAction, 380);
+            // Trigger visual hit burst & camera effect
+            rendererRef.current.triggerHit(evt, finalRating);
+            audioEngineRef.current.playHitSound(finalRating);
 
-        // Check if matching note is close in time
-        const curr = currentTimeRef.current;
-        const targetNote = currentTrack.notes.find(
-          (n) => n.action === matchedAction && Math.abs(n.time - curr) <= 0.35
-        );
+            // Update Pose Guide
+            setCurrentAction(evt.action);
 
-        if (targetNote) {
-          const diff = Math.abs(targetNote.time - curr);
-          const rating: HitRating = diff < 0.12 ? 'SUPERB' : diff < 0.22 ? 'PERFECT' : 'GOOD';
-          handleNoteHit(targetNote, rating);
-        } else if (!settings.autoplay) {
-          if (settings.soundEnabled) {
-            soundEngine.playActionHit(matchedAction, 'GOOD');
+            // Update Score & Combo
+            if (finalRating !== 'MISS') {
+              setScore((s) => s + hitResult.finalScore);
+              setCombo((c) => {
+                const nextCombo = c + 1;
+                setMaxCombo((mc) => Math.max(mc, nextCombo));
+                return nextCombo;
+              });
+              setCaloriesBurned((cal) => cal + 0.15);
+            } else {
+              setCombo(0);
+            }
+
+            setLatestRating(finalRating);
+            setRatingTriggerId(Date.now());
           }
         }
       }
+
+      // Render 3D scene
+      rendererRef.current.render({
+        currentTime: engineTime,
+        bpm,
+        beatProgress: beatPos.fraction,
+        activeEvents,
+        combo,
+        score,
+        width: 1920,
+        height: 1080,
+        dt,
+      });
+
+      animId = requestAnimationFrame(loop);
     };
 
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [currentTrack.notes, triggerPose, handleNoteHit, settings.autoplay, settings.soundEnabled]);
+    animId = requestAnimationFrame(loop);
+    return () => cancelAnimationFrame(animId);
+  }, [beatGrid, beatmapData, combo, score]);
 
-  // Find upcoming next note for pose guide preview
-  const nextNote = currentTrack.notes.find((n) => n.time > currentTime) || null;
+  // Audio Playback Handlers
+  const handlePlay = () => {
+    audioClockRef.current.play(currentTime);
+    setIsPlaying(true);
+  };
+
+  const handlePause = () => {
+    const pauseTime = audioClockRef.current.pause();
+    setCurrentTime(pauseTime);
+    setIsPlaying(false);
+  };
+
+  const handleSeek = (timeSec: number) => {
+    audioClockRef.current.seek(timeSec);
+    setCurrentTime(timeSec);
+  };
+
+  const handleReset = () => {
+    handleSeek(0);
+    setScore(0);
+    setCombo(0);
+    setCaloriesBurned(0);
+    setCurrentAction('REST');
+    audioClockRef.current.resetTriggeredSet();
+  };
+
+  const handleToggleMute = () => {
+    const nextMuted = !isMuted;
+    setIsMuted(nextMuted);
+    audioEngineRef.current.setVolume(nextMuted ? 0 : 0.8);
+  };
+
+  // Music Import Handler (MP3 / WAV / M4A)
+  const handleImportMusic = async (file: File) => {
+    try {
+      const { buffer, peaks, duration: audioDur } = await audioEngineRef.current.loadAudioFile(file);
+      setMusicFileName(file.name);
+      setWaveformPeaks(peaks);
+      setDuration(audioDur);
+      setProject((p) => ({
+        ...p,
+        musicFileName: file.name,
+        audioDuration: audioDur,
+      }));
+      handleSeek(0);
+    } catch (err) {
+      console.error('Audio import failed:', err);
+    }
+  };
+
+  // Project Export & Import
+  const handleExportProject = () => {
+    const projectToSave: BeatmapProject = {
+      ...project,
+      bpm: beatGrid.getConfig().bpm,
+      beatOffset: beatGrid.getConfig().beatOffset,
+      beatDivision: beatGrid.getConfig().beatDivision,
+      theme: currentTheme.id,
+      audioDuration: duration,
+      events: beatmapData.getEvents(),
+      name: workoutTitle,
+    };
+    ProjectManager.downloadProjectFile(projectToSave);
+  };
+
+  const handleImportProject = async (file: File) => {
+    try {
+      const text = await file.text();
+      const imported = ProjectManager.importFromJson(text);
+      setProject(imported);
+      setWorkoutTitle(imported.name);
+      beatmapData.setEvents(imported.events);
+      beatGrid.updateConfig({
+        bpm: imported.bpm,
+        beatOffset: imported.beatOffset,
+        beatDivision: imported.beatDivision,
+      });
+      setCurrentTheme(getTheme(imported.theme));
+      setBeatmapVersion((v) => v + 1);
+      handleSeek(0);
+    } catch (err) {
+      console.error('Project import failed:', err);
+    }
+  };
+
+  // Beat Grid Settings Update
+  const handleUpdateGrid = (newBpm: number, newOffset: number, newDivision: number) => {
+    beatGrid.updateConfig({
+      bpm: newBpm,
+      beatOffset: newOffset,
+      beatDivision: newDivision,
+    });
+    setBeatGrid(new BeatGrid(beatGrid.getConfig()));
+  };
+
+  // Fullscreen toggle
+  const handleToggleFullscreen = () => {
+    if (!document.fullscreenElement) {
+      document.documentElement.requestFullscreen().catch(() => {});
+      setIsFullscreen(true);
+    } else {
+      document.exitFullscreen().catch(() => {});
+      setIsFullscreen(false);
+    }
+  };
 
   return (
-    <div 
+    <div
       id="app-root-container"
       className="min-h-screen w-full bg-[#020205] text-white flex flex-col items-center justify-between overflow-hidden font-sans select-none"
     >
-      {/* Top Header / Broadcast Bar (Hidden in full recording mode) */}
-      {!isRecordingMode && (
-        <header className="w-full bg-[#0a0614]/90 backdrop-blur-xl border-b border-white/10 px-4 py-2.5 flex items-center justify-between z-30">
-          <div className="flex items-center gap-2.5">
-            <div className="w-7 h-7 rounded-lg bg-gradient-to-tr from-[#00f2ff] to-[#7000ff] flex items-center justify-center font-black text-white text-xs shadow-[0_0_15px_rgba(0,242,255,0.4)]">
-              NR
-            </div>
-            <div>
-              <h1 className="text-sm font-black tracking-wide text-white uppercase flex items-center gap-2">
-                Neon Rhythm Fitness
-                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#00f2ff]/20 text-[#00f2ff] border border-[#00f2ff]/30">
-                  16:9 Studio
-                </span>
-              </h1>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-3">
-            <span className="hidden sm:inline-block text-xs text-white/50">
-              Auto-recording ready for YouTube workout channels
-            </span>
-          </div>
-        </header>
-      )}
-
-      {/* 16:9 Dedicated Video Stage Frame Container */}
-      <main 
-        id="video-viewport-container"
-        className={`relative flex-1 w-full flex items-center justify-center p-0 ${
-          isRecordingMode ? 'max-w-none h-screen bg-[#020205]' : 'max-w-[1400px] p-2 sm:p-4'
-        }`}
-      >
-        {/* 16:9 Aspect Ratio Frame Box */}
-        <div 
-          id="game-16-9-viewport"
-          className="relative w-full aspect-video max-h-[85vh] rounded-2xl overflow-hidden shadow-2xl border border-white/15 bg-black flex items-center justify-center"
-          style={{
-            boxShadow: `0 0 60px rgba(0, 242, 255, 0.15)`,
-          }}
-        >
-          {/* Main Neon Tunnel 3D Canvas */}
-          <NeonTunnelCanvas
-            currentTime={currentTime}
-            notes={currentTrack.notes}
-            approachTime={settings.approachTime}
-            theme={theme}
-            bpm={currentTrack.bpm}
-            currentAction={currentAction}
-            cameraShake={settings.cameraShake}
-            viewMode={settings.viewMode}
-            onNoteTrigger={handleCanvasNoteTrigger}
-          />
-
-          {/* Upper Left: Dynamic Stick-Figure Pose Guide */}
-          {settings.showStickGuide && (
-            <div className="absolute top-4 left-4 z-20">
-              <StickFigureGuide
-                currentAction={currentAction}
-                nextNote={nextNote}
-                currentTime={currentTime}
-                theme={theme}
-                bpm={currentTrack.bpm}
-              />
-            </div>
-          )}
-
-          {/* Upper Right: Score & Combo Feedback HUD */}
-          {settings.showHUD && (
-            <div className="absolute top-4 right-4 z-20">
-              <ScoreComboHUD
-                stats={stats}
-                theme={theme}
-                bpm={currentTrack.bpm}
-              />
-            </div>
-          )}
-
-          {/* Broadcast Overlays (Watermark, Countdown, Custom audio, Rec tag) */}
-          <RecordingOverlays
-            isRecordingMode={isRecordingMode}
-            onExitRecordingMode={() => setIsRecordingMode(false)}
-            settings={settings}
-            onUpdateSettings={handleUpdateSettings}
-            currentTrack={currentTrack}
-            countdown={countdown}
-            theme={theme}
-          />
-        </div>
-      </main>
-
-      {/* Interactive Timeline Sequencer & Editor (Collapsible on bottom) */}
-      {!isRecordingMode && (
-        <TimelineEditor
-          currentTrack={currentTrack}
-          currentTime={currentTime}
-          onSeek={handleSeek}
-          onUpdateNotes={(updatedNotes) => {
-            setCurrentTrack((prev) => ({ ...prev, notes: updatedNotes }));
-          }}
-          theme={theme}
-          isOpen={isTimelineOpen}
-          onToggleOpen={() => setIsTimelineOpen((open) => !open)}
+      {/* Top Header / Editor Toolbar (Hidden in Video Mode) */}
+      {mode === 'editor' && (
+        <EditorToolbar
+          mode={mode}
+          onSetMode={setMode}
+          beatGrid={beatGrid}
+          onUpdateGrid={handleUpdateGrid}
+          currentTheme={currentTheme}
+          onSelectTheme={(id) => setCurrentTheme(getTheme(id))}
+          onImportMusic={handleImportMusic}
+          onExportProject={handleExportProject}
+          onImportProject={handleImportProject}
+          musicFileName={musicFileName}
         />
       )}
 
-      {/* Workout Control Bar on Bottom (Playback, Autoplay, Track, Themes, Rec Mode) */}
-      {!isRecordingMode && (
-        <WorkoutControls
-          isPlaying={isPlaying}
-          onTogglePlay={handleTogglePlay}
-          onRestart={handleRestart}
+      {/* Main 16:9 Video Canvas Frame Viewport */}
+      <main
+        id="video-viewport-container"
+        ref={containerRef}
+        className={`relative flex-1 w-full flex items-center justify-center p-0 ${
+          mode === 'video' ? 'max-w-none h-screen bg-[#020205]' : 'max-w-[1440px] p-2 sm:p-4'
+        }`}
+      >
+        {/* 16:9 Aspect Ratio Game Box */}
+        <div
+          id="game-16-9-viewport"
+          className="relative w-full aspect-video max-h-[85vh] rounded-2xl overflow-hidden shadow-2xl border border-white/15 bg-black flex items-center justify-center"
+          style={{
+            boxShadow: `0 0 60px ${currentTheme.colors.primary}22`,
+          }}
+        >
+          {/* Main 3D Canvas */}
+          <canvas
+            ref={canvasRef}
+            width={1920}
+            height={1080}
+            className="w-full h-full object-contain"
+          />
+
+          {/* YouTube 16:9 Safe Zone Grid Overlay */}
+          {showSafeZones && (
+            <div className="absolute inset-0 pointer-events-none border-2 border-dashed border-[#00f2ff]/30 flex flex-col justify-between p-8">
+              <div className="flex justify-between text-[10px] font-mono text-[#00f2ff]/50">
+                <span>SAFE ZONE TOP-LEFT</span>
+                <span>YOUTUBE 16:9 (1920x1080)</span>
+                <span>SAFE ZONE TOP-RIGHT</span>
+              </div>
+              <div className="w-full border-t border-dashed border-white/10" />
+              <div className="flex justify-between text-[10px] font-mono text-[#00f2ff]/50">
+                <span>BOTTOM-LEFT CUE</span>
+                <span>CENTER HIT TARGET</span>
+                <span>BOTTOM-RIGHT HUD</span>
+              </div>
+            </div>
+          )}
+
+          {/* Upper-Left: Animated Pose Guide */}
+          <div className="absolute top-4 left-4 z-30">
+            <PoseGuide
+              currentAction={currentAction}
+              upcomingAction={upcomingAction}
+              bpm={beatGrid.getConfig().bpm}
+              beatProgress={beatGrid.getBeatPosition(currentTime).fraction}
+            />
+          </div>
+
+          {/* Upper-Right: Score / Combo HUD */}
+          <div className="absolute top-4 right-4 z-30">
+            <ScoreComboHUD
+              score={score}
+              combo={combo}
+              maxCombo={maxCombo}
+              caloriesBurned={caloriesBurned}
+              bpm={beatGrid.getConfig().bpm}
+              latestRating={latestRating}
+              ratingTriggerId={ratingTriggerId}
+              currentTime={currentTime}
+              totalDuration={duration}
+            />
+          </div>
+
+          {/* Watermark & Channel Title Overlay */}
+          {showWatermark && (
+            <div className="absolute bottom-4 left-4 z-30 pointer-events-none flex flex-col items-start bg-black/50 backdrop-blur-md px-3 py-1.5 rounded-xl border border-white/10">
+              <span className="text-xs font-black text-white tracking-wider">
+                {workoutTitle}
+              </span>
+              <span className="text-[10px] font-bold text-[#00f2ff]">
+                {channelName}
+              </span>
+            </div>
+          )}
+        </div>
+      </main>
+
+      {/* Mode-Specific Bottom Controls */}
+      {mode === 'editor' ? (
+        <BeatmapTimelineEditor
+          beatmapData={beatmapData}
+          beatGrid={beatGrid}
           currentTime={currentTime}
-          duration={currentTrack.duration}
+          duration={duration}
+          isPlaying={isPlaying}
+          peaks={waveformPeaks}
+          onPlay={handlePlay}
+          onPause={handlePause}
           onSeek={handleSeek}
-          currentTrack={currentTrack}
-          onSelectTrack={handleSelectTrack}
-          settings={settings}
-          onUpdateSettings={handleUpdateSettings}
-          isRecordingMode={isRecordingMode}
-          onToggleRecordingMode={() => setIsRecordingMode(true)}
+          onBeatmapChanged={() => setBeatmapVersion((v) => v + 1)}
+        />
+      ) : (
+        <VideoRecordingBar
+          isPlaying={isPlaying}
+          onPlay={handlePlay}
+          onPause={handlePause}
+          onReset={handleReset}
+          isMuted={isMuted}
+          onToggleMute={handleToggleMute}
+          showWatermark={showWatermark}
+          onToggleWatermark={() => setShowWatermark(!showWatermark)}
+          channelName={channelName}
+          workoutTitle={workoutTitle}
+          showSafeZones={showSafeZones}
+          onToggleSafeZones={() => setShowSafeZones(!showSafeZones)}
+          isFullscreen={isFullscreen}
+          onToggleFullscreen={handleToggleFullscreen}
+          onExitVideoMode={() => setMode('editor')}
         />
       )}
     </div>

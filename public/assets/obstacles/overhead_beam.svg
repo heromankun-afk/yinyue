@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 80" width="400" height="80">
+  <rect x="10" y="10" width="380" height="60" rx="10" fill="#f97316" opacity="0.4" stroke="#f97316" stroke-width="4"/>
+  <text x="200" y="48" fill="#ffffff" font-family="sans-serif" font-weight="900" font-size="24" text-anchor="middle">▼ SQUAT ▼</text>
+</svg>

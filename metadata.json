@@ -1,0 +1,6 @@
+{
+  "name": "Neon Rhythm Fitness",
+  "description": "A 16:9 browser-based rhythm fitness workout game designed for YouTube video recording with neon tunnel perspective graphics, animated stick-figure pose guide, timeline editor, and autoplay mode.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
